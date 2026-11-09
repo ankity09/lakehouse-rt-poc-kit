@@ -41,14 +41,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from requests.adapters import HTTPAdapter
-from pyspark.sql.types import (DoubleType, IntegerType, LongType, StringType, StructField, StructType,
+from pyspark.sql.types import (BooleanType, DoubleType, IntegerType, LongType, StringType, StructField, StructType,
                                TimestampType)
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")  # all times in UTC
-KIT_VERSION = "2026-11-03"
+KIT_VERSION = "2026-11-09"
+POLL_SECONDS = 0.5
+CLEANUP_SECONDS = 5  # separate from the application deadline; cancellation is best effort
 QUERY_FILE_NAME = "poc_queries.sql"   # must sit in the same folder as this notebook
 _timeout = dbutils.widgets.get("7_timeout_seconds").strip()
-TIMEOUT_SECONDS = int(_timeout) if _timeout.isdigit() else 0  # your application's client timeout; queries still running then are canceled (checked below)
+TIMEOUT_SECONDS = int(_timeout) if _timeout.isdigit() else 0  # your application's client timeout; cancellation is requested for unfinished queries (checked below)
 LATENCY_ROUNDS = 4                    # round 1 = first touch (cold), rounds 2 to 4 = warm
 _busiest = dbutils.widgets.get("6_busiest_minute").replace(",", "").strip()
 BUSIEST_MINUTE_QUERIES = int(_busiest) if _busiest.isdigit() else 0  # queries in your busiest minute so far; sets the 1x load rate (checked below)
@@ -275,27 +277,119 @@ def restart_cold(w):
 
 # ------------------------------------------------------------------ running queries
 def run_sql(session, wid, sql):
-    """One query through the Statement Execution API. Canceled at TIMEOUT_SECONDS, like your application's client."""
-    body = {"warehouse_id": wid, "statement": sql, "wait_timeout": f"{TIMEOUT_SECONDS}s",
-            "on_wait_timeout": "CANCEL", "disposition": "INLINE", "format": "JSON_ARRAY"}
-    t0 = time.time()
+    """Freeze the client outcome at its deadline, then separately clean up known unfinished work.
+
+    Never retry a submission: a lost response may still have started a statement. HTTP timeouts
+    bound socket waits, not an exact wall-clock interrupt; late responses never count as answered.
+    """
+    terminal = {"SUCCEEDED", "FAILED", "CANCELED", "CLOSED"}
+    t0, begin = time.time(), time.monotonic()
+    deadline = begin + TIMEOUT_SECONDS
+    res = {"statement_id": None, "state": None, "initial_state": None, "final_state": None,
+           "error": None, "error_code": None, "http_status": None, "rows_returned": None,
+           "client_outcome": None, "cancel_requested": False, "cancel_confirmed": False,
+           "cleanup_error": None, "cleanup_seconds": 0.0, "t0": t0}
+
+    def receive(r):
+        res["http_status"] = r.status_code
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        status = j.get("status") or {}
+        res["statement_id"] = j.get("statement_id") or res["statement_id"]
+        state = status.get("state")
+        if state:
+            res["state"] = res["final_state"] = state
+        err = status.get("error") or {}
+        if err or r.status_code != 200:
+            res["error_code"] = err.get("error_code") or j.get("error_code")
+            res["error"] = err.get("message") or j.get("message") or r.text
+        if r.status_code != 200:
+            res["client_outcome"] = "ERROR"
+            if not state:
+                res["state"] = f"HTTP_{r.status_code}"
+        elif not state:
+            res["client_outcome"] = "ERROR"
+            res["error"] = "Statement API response has no status.state: " + r.text
+        res["rows_returned"] = (j.get("manifest") or {}).get("total_row_count")
+
+    # The API accepts 0 (async) or 5..50 seconds. Leave time to receive the ID and poll.
+    initial_wait = min(10, TIMEOUT_SECONDS // 2)
+    initial_wait = initial_wait if initial_wait >= 5 else 0
+    body = {"warehouse_id": wid, "statement": sql, "wait_timeout": f"{initial_wait}s",
+            "on_wait_timeout": "CONTINUE", "disposition": "INLINE", "format": "JSON_ARRAY"}
     try:
-        r = session.post(HOST + "/api/2.0/sql/statements", json=body, timeout=TIMEOUT_SECONDS + 60)
-    except Exception as e:  # network problem on the notebook side
-        return {"statement_id": None, "state": "CLIENT_ERROR", "error": repr(e)[:500], "rows_returned": None,
-                "t0": t0, "t1": time.time()}
-    t1 = time.time()
-    try:
-        j = r.json()
-    except ValueError:
-        j = {}
-    if r.status_code != 200:
-        return {"statement_id": j.get("statement_id"), "state": f"HTTP_{r.status_code}",
-                "error": str(j.get("message") or r.text)[:500], "rows_returned": None, "t0": t0, "t1": t1}
-    status = j.get("status") or {}
-    msg = (status.get("error") or {}).get("message")
-    return {"statement_id": j.get("statement_id"), "state": status.get("state"), "error": msg[:500] if msg else None,
-            "rows_returned": (j.get("manifest") or {}).get("total_row_count"), "t0": t0, "t1": t1}
+        receive(session.post(HOST + "/api/2.0/sql/statements", json=body,
+                             timeout=max(0.001, deadline - time.monotonic())))
+        res["initial_state"] = res["state"]
+        while not res["client_outcome"] and res["state"] not in terminal:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not res["statement_id"]:
+                res["client_outcome"], res["error"] = "ERROR", "Statement API returned no statement_id"
+                break
+            time.sleep(min(POLL_SECONDS, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            receive(session.get(HOST + "/api/2.0/sql/statements/" + res["statement_id"], timeout=remaining))
+    except Exception as e:
+        res["client_outcome"], res["error"] = "ERROR", repr(e)
+        res["state"] = res["state"] or "CLIENT_ERROR"
+
+    elapsed = time.monotonic() - begin
+    server_timeout = (res["error_code"] in {"QUERY_TIMEOUT", "STATEMENT_TIMEOUT", "TIMED_OUT", "TIMEOUT"}
+                      or bool(re.fullmatch(r"timeout expired[.]?", res["error"] or "", re.I)))
+    if elapsed >= TIMEOUT_SECONDS or server_timeout:
+        res["client_outcome"] = "TIMED_OUT"
+    elif not res["client_outcome"]:
+        res["client_outcome"] = "ANSWERED" if res["state"] == "SUCCEEDED" else "ERROR"
+    # Project monotonic elapsed onto UTC for consistent logs even if the wall clock changes.
+    res["t1"] = t0 + min(elapsed, TIMEOUT_SECONDS)
+    res["response_overrun_seconds"] = max(0.0, elapsed - TIMEOUT_SECONDS)
+    cleanup_begin = time.monotonic()
+
+    if res["statement_id"] and res["final_state"] not in terminal:
+        cleanup_deadline = time.monotonic() + CLEANUP_SECONDS
+        errors = []
+
+        def cleanup_response(r):
+            if r.status_code != 200:
+                errors.append(f"HTTP {r.status_code}: {r.text}")
+                return
+            try:
+                status = (r.json().get("status") or {})
+                if status.get("state"):
+                    res["final_state"] = status["state"]
+                if status.get("error"):
+                    errors.append(str(status["error"]))
+            except ValueError:
+                errors.append("Invalid JSON in cleanup response")
+
+        res["cancel_requested"] = True
+        try:
+            cleanup_response(session.post(HOST + "/api/2.0/sql/statements/" + res["statement_id"] + "/cancel",
+                                          timeout=max(0.001, cleanup_deadline - time.monotonic())))
+        except Exception as e:
+            errors.append(repr(e))
+        while res["final_state"] not in terminal and time.monotonic() < cleanup_deadline:
+            try:
+                cleanup_response(session.get(HOST + "/api/2.0/sql/statements/" + res["statement_id"],
+                                             timeout=max(0.001, cleanup_deadline - time.monotonic())))
+            except Exception as e:
+                errors.append(repr(e))
+                break
+            time.sleep(min(POLL_SECONDS, max(0, cleanup_deadline - time.monotonic())))
+        res["cancel_confirmed"] = res["final_state"] == "CANCELED"
+        if res["final_state"] not in terminal:
+            errors.append("Terminal server state unconfirmed; check Query History before another test")
+        res["cleanup_error"] = " | ".join(dict.fromkeys(errors)) or None
+    elif not res["statement_id"] and res["client_outcome"] != "ANSWERED":
+        res["cleanup_error"] = "No statement ID: submission may have reached the server; check Query History"
+    res["cleanup_seconds"] = max(0.0, time.monotonic() - cleanup_begin)
+    return res
 
 
 # ------------------------------------------------------------------ the log table
@@ -307,7 +401,36 @@ LOG_SCHEMA = StructType([StructField(n, t) for n, t in [
     ("run_round", IntegerType()), ("seq", IntegerType()), ("statement_id", StringType()), ("state", StringType()),
     ("error", StringType()), ("rows_returned", LongType()), ("due_at", TimestampType()),
     ("client_start", TimestampType()), ("client_end", TimestampType()), ("client_seconds", DoubleType()),
-    ("run_by", StringType())]])
+    ("run_by", StringType()),
+    ("client_outcome", StringType()), ("initial_state", StringType()), ("final_state", StringType()),
+    ("error_code", StringType()), ("http_status", IntegerType()), ("cancel_requested", BooleanType()),
+    ("cancel_confirmed", BooleanType()), ("cleanup_error", StringType()), ("cleanup_seconds", DoubleType()),
+    ("warehouse_config", StringType()), ("response_overrun_seconds", DoubleType())]])
+
+
+def ensure_log_schema():
+    """Append nullable diagnostics to the original schema without rewriting historical rows."""
+    have = {f.name for f in spark.table(quote_table(LOG_TABLE)).schema.fields}
+    missing_core = [f.name for f in LOG_SCHEMA.fields[:25] if f.name not in have]
+    if missing_core:
+        raise ValueError(f"Missing original columns {missing_core}; use a new log table")
+    additions = [f for f in LOG_SCHEMA.fields[25:] if f.name not in have]
+    if additions:
+        cols = ", ".join(f"`{f.name}` {f.dataType.simpleString().upper()}" for f in additions)
+        spark.sql(f"ALTER TABLE {quote_table(LOG_TABLE)} ADD COLUMNS ({cols})")
+    return len(additions)
+
+
+def warehouse_config(w):
+    keys = ("id", "name", "warehouse_type", "cluster_size", "min_num_clusters", "max_num_clusters",
+            "max_dbu", "max_dbu_multiplier", "auto_stop_mins", "enable_serverless_compute")
+    return json.dumps({k: w[k] for k in keys if k in w}, sort_keys=True)
+
+
+def show_warehouse_config(w):
+    print("Warehouse settings reported by the API: " + warehouse_config(w))
+    if w.get("warehouse_type") == "REALTIME":
+        print("The configured cap does not show current DBUs or prove autoscaling occurred.")
 
 
 def ts(t):
@@ -319,7 +442,10 @@ def log_row(w, b, res, phase, round_=None, seq=None, due=None, target_qps=None):
             target_qps, MINUTES if MODE == "load" else None, TIMEOUT_SECONDS, b["query_id"], b["window"],
             b["variant"], b["label"], round_, seq, res["statement_id"], res["state"], res["error"],
             int(res["rows_returned"]) if res["rows_returned"] is not None else None, ts(due), ts(res["t0"]),
-            ts(res["t1"]), round(res["t1"] - res["t0"], 3), USER)
+            ts(res["t1"]), round(res["t1"] - res["t0"], 3), USER,
+            res["client_outcome"], res["initial_state"], res["final_state"], res["error_code"], res["http_status"],
+            res["cancel_requested"], res["cancel_confirmed"], res["cleanup_error"],
+            round(res["cleanup_seconds"], 3), warehouse_config(w), round(res["response_overrun_seconds"], 3))
 
 
 def write_log(rows):
@@ -336,12 +462,40 @@ def log_table_exists():
         return False
 
 
-def summarize(rows, idx_state=17, idx_secs=23):
-    states = [r[idx_state] for r in rows]
-    secs = [r[idx_secs] for r in rows if r[idx_state] == "SUCCEEDED"]
-    return {"queries": len(rows), "answered": states.count("SUCCEEDED"), "timed_out": states.count("CANCELED"),
-            "errors": len(rows) - states.count("SUCCEEDED") - states.count("CANCELED"),
+def row_outcome(row):
+    if len(row) > 25 and row[25]:
+        return row[25]
+    # Original logs cannot establish whether a nonterminal response later finished in time.
+    if row[17] == "SUCCEEDED":
+        return "ANSWERED" if row[23] is not None and row[9] is not None and row[23] <= row[9] else "UNKNOWN"
+    return {"CANCELED": "TIMED_OUT", "FAILED": "ERROR",
+            "CLIENT_ERROR": "ERROR"}.get(row[17], "ERROR" if (row[17] or "").startswith("HTTP_") else "UNKNOWN")
+
+
+def summarize(rows):
+    outcomes = [row_outcome(r) for r in rows]
+    secs = [r[23] for r in rows if row_outcome(r) == "ANSWERED"]
+    return {"queries": len(rows), "answered": outcomes.count("ANSWERED"), "timed_out": outcomes.count("TIMED_OUT"),
+            "errors": outcomes.count("ERROR"), "unknown": outcomes.count("UNKNOWN"),
             "median_s": round(statistics.median(secs), 2) if secs else None}
+
+
+def print_diagnostics(rows):
+    groups = {}
+    for r in rows:
+        if row_outcome(r) != "ANSWERED" or r[32]:
+            key = (row_outcome(r), r[17], r[27], r[28], r[29], r[30], r[31], r[18], r[32])
+            groups.setdefault(key, []).append(r[16])
+    for key, ids in sorted(groups.items(), key=lambda item: -len(item[1]))[:10]:
+        outcome, state, final, code, http, requested, confirmed, error, cleanup = key
+        print(f"  {len(ids):,} {outcome}: state={state}, final={final}, code={code}, HTTP={http}, "
+              f"cancel requested={requested}, confirmed={confirmed}; example statement={ids[0]}")
+        if error:
+            print("    error: " + error[:1000])
+        if cleanup:
+            print("    cleanup: " + cleanup[:1000])
+    if any(r[32] for r in rows):
+        print("WARNING: cleanup diagnostics are logged. Check Query History for unfinished work before another test.")
 
 
 def peak_in_flight(rows):
@@ -421,11 +575,12 @@ def mode_check():
                 add("FIX", name, f"is not a Real-Time warehouse (its type is {wt}). Delete it and create it again "
                                  f"with Type = Real-Time (step A3).")
                 continue
-            add("OK", name, f"Real-Time, query size {size}, auto stop {w.get('auto_stop_mins')} minutes")
+            add("OK", name, f"Real-Time, query size {size}, max DBU/h {w.get('max_dbu', 'not reported')}, "
+                            f"auto stop {w.get('auto_stop_mins')} minutes")
         res = run_sql(API, w["id"], "SELECT 1 AS ok")
-        if res["state"] == "SUCCEEDED":
+        if res["client_outcome"] == "ANSWERED":
             add("OK", name, f"you can run queries on it ({res['t1'] - res['t0']:.1f} s, including start-up)")
-        elif res["state"] == "CANCELED":
+        elif res["client_outcome"] == "TIMED_OUT":
             add("WARN", name, f"the test query was still waiting after {TIMEOUT_SECONDS} s, probably while the warehouse started. "
                               "Run Mode = check again in a minute.")
         else:
@@ -450,12 +605,8 @@ def mode_check():
             cols = ", ".join(f"`{f.name}` {f.dataType.simpleString().upper()}" for f in LOG_SCHEMA.fields)
             spark.sql(f"CREATE TABLE IF NOT EXISTS {quote_table(LOG_TABLE)} ({cols}) "
                       f"COMMENT 'Lakehouse//RT POC test kit: one row per query run'")
-            have = {f.name for f in spark.table(quote_table(LOG_TABLE)).schema.fields}
-            missing = [f.name for f in LOG_SCHEMA.fields if f.name not in have]
-            if missing:
-                add("FIX", f"log table {LOG_TABLE}", f"exists but is missing columns {missing}. Use a new table name.")
-            else:
-                add("OK", f"log table {LOG_TABLE}", "ready")
+            added = ensure_log_schema()
+            add("OK", f"log table {LOG_TABLE}", f"ready; added {added} diagnostic columns" if added else "ready")
         except Exception as e:
             add("FIX", f"log table {LOG_TABLE}", "couldn't create it. You need CREATE TABLE and MODIFY on the schema "
                                                  f"(step A5). ({str(e).splitlines()[0][:160]})")
@@ -493,12 +644,17 @@ def require_ready_for_tests():
         stop("The query file has problems. Run Mode = check to see them, fix the file, and run again.")
     if not log_table_exists():
         stop(f"The log table {LOG_TABLE} doesn't exist yet. Run Mode = check first; it creates the table.")
+    try:
+        ensure_log_schema()
+    except Exception as e:
+        stop(f"The log table needs an upgrade. Run Mode = check first. ({e})")
     w = WAREHOUSES.get(WAREHOUSE_NAME)
     if not w:
         stop(f"The warehouse {WAREHOUSE_NAME} was not found. Run Mode = check to see what's missing.")
     is_rt = w.get("warehouse_type") == "REALTIME"
     if (WAREHOUSE_NAME == "poc-rt") != is_rt:
         stop(f"{WAREHOUSE_NAME} has the wrong type ({w.get('warehouse_type')}). Run Mode = check to see what to fix.")
+    show_warehouse_config(w)
     return w
 
 
@@ -509,13 +665,14 @@ def mode_smoke(w):
     for i, b in enumerate(BLOCKS, 1):
         res = run_sql(API, w["id"], wrap(b["sql"], f"{RUN_ID}-s{i}"))
         rows.append(log_row(w, b, res, "smoke", round_=1, seq=i))
-        status = {"SUCCEEDED": "OK", "CANCELED": "TIMED OUT"}.get(res["state"], res["state"])
+        status = {"ANSWERED": "OK", "TIMED_OUT": "TIMED OUT"}.get(res["client_outcome"], res["state"])
         print(f"{i:>3}/{len(BLOCKS)}  {b['label']:<30} {status:<10} {res['t1'] - res['t0']:6.1f} s   "
               f"rows: {res['rows_returned'] if res['rows_returned'] is not None else '-'}"
               + (f"\n          error: {res['error']}" if res["error"] else ""))
     write_log(rows)
     s = summarize(rows)
-    bad = [r[13] for r in rows if r[17] != "SUCCEEDED"]
+    bad = [r[13] for r in rows if row_outcome(r) != "ANSWERED"]
+    print_diagnostics(rows)
     print("\n" + "=" * 100)
     if bad:
         print(f"{len(bad)} of {len(rows)} queries did not succeed on {w['name']}: {', '.join(bad)}.\n"
@@ -543,6 +700,7 @@ def mode_latency(w):
                   f"{s['timed_out']} timed out, {s['errors']} errors; median {s['median_s']} s (notebook-side).")
     finally:
         write_log(rows)
+    print_diagnostics(rows)
     return summarize(rows)
 
 
@@ -555,7 +713,11 @@ def mode_load(w):
     for i, b in enumerate(BLOCKS, 1):
         res = run_sql(API, w["id"], wrap(b["sql"], f"{RUN_ID}-w{i}"))
         warm.append(log_row(w, b, res, "warmup", seq=i))
-    workers = min(1500, int(math.ceil(qps * (TIMEOUT_SECONDS + 10))) + 16)
+    if summarize(warm)["answered"] != len(warm):
+        write_log(warm)
+        print_diagnostics(warm)
+        stop("Warm-up did not answer every query within the client deadline. Fix this before applying load.")
+    workers = min(1500, int(math.ceil(qps * (TIMEOUT_SECONDS + CLEANUP_SECONDS + 5))) + 16)
     session = new_session(workers)
     rows, lock = [], threading.Lock()
 
@@ -567,10 +729,11 @@ def mode_load(w):
 
     print(f"\nLoad test: {LOAD_RATE} the busiest minute = {qps:.1f} queries per second "
           f"({BUSIEST_MINUTE_QUERIES * mult} a minute) for {MINUTES} minutes, cycling through the query file. "
-          f"Queries still running after {TIMEOUT_SECONDS} s are canceled, like your application.\n")
+          f"Client waits end after {TIMEOUT_SECONDS} s; cancellation is then requested for unfinished statements.\n")
     start = time.time() + 2
     deadline = start + MINUTES * 60
     sent, next_report = 0, start + 60
+    futures = []
     try:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             while True:
@@ -580,7 +743,7 @@ def mode_load(w):
                 delay = due - time.time()
                 if delay > 0:
                     time.sleep(delay)
-                ex.submit(task, sent + 1, BLOCKS[sent % len(BLOCKS)], due)
+                futures.append(ex.submit(task, sent + 1, BLOCKS[sent % len(BLOCKS)], due))
                 sent += 1
                 if time.time() >= next_report:
                     with lock:
@@ -588,14 +751,20 @@ def mode_load(w):
                     print(f"{(time.time() - start) / 60:4.1f} min: {sent:,} sent, {s['answered']:,} answered, "
                           f"{s['timed_out']:,} timed out, {s['errors']:,} errors")
                     next_report += 60
-            print(f"All {sent:,} queries sent. Waiting up to {TIMEOUT_SECONDS} s for the last ones...")
+            print(f"All {sent:,} queries submitted to the notebook workers. Draining client waits "
+                  f"({TIMEOUT_SECONDS} s each) and cancellation checks ({CLEANUP_SECONDS} s budget each)...")
+        # Surface unexpected worker exceptions instead of silently losing queries from the log.
+        for future in futures:
+            future.result()
     finally:
+        session.close()
         write_log(warm + rows)
     s = summarize(rows)
     late = sum(1 for r in rows if r[21] and r[20] and (r[21] - r[20]).total_seconds() > 1)
     s.update({"target_qps": round(qps, 2), "sent": sent, "peak_in_flight": peak_in_flight(rows), "sent_late": late})
     print(f"\nNotebook-side summary: {s['answered']:,} answered, {s['timed_out']:,} timed out, {s['errors']:,} errors; "
-          f"median {s['median_s']} s; peak {s['peak_in_flight']} queries in flight.")
+          f"median {s['median_s']} s; peak {s['peak_in_flight']} client waits in flight.")
+    print_diagnostics(rows)
     if late > 0.01 * max(sent, 1):
         print(f"WARNING: {late:,} queries were sent more than 1 s late, so the notebook couldn't keep up with the "
               f"rate. Tell Databricks; the results understate the load.")
@@ -611,8 +780,8 @@ else:
     for wmsg in WARNINGS:
         print("WARN (query file): " + wmsg)
     SUMMARY = {"smoke": mode_smoke, "latency": mode_latency, "load": mode_load}[MODE](W)
-    print("\nOfficial numbers come from the poc_results notebook, about 15 minutes after a test ends "
-          "(the query history takes a few minutes to update).")
+    print("\nClient outcomes and diagnostics are available immediately in poc_results. "
+          "Server timings take about 15 minutes to appear; billing takes longer.")
 
 SUMMARY.update({"run_id": RUN_ID, "mode": MODE, "warehouse": WAREHOUSE_NAME})
 print(f"\nDONE. Run ID: {RUN_ID}")

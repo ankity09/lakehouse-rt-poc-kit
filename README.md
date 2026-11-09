@@ -24,24 +24,24 @@ Everything runs inside your Databricks workspace, as you, with your permissions.
 
 | Mode | What it does | How long |
 |---|---|---|
-| `check` | Checks your settings, the two POC warehouses, your permissions, the log table and the query file, and creates the log table. Runs no queries. | 1 to 3 minutes |
+| `check` | Checks your settings, the two POC warehouses, your permissions, the log table and the query file, and creates or upgrades the log table. Sends SELECT 1 to each warehouse. | 1 to 3 minutes |
 | `smoke` | Runs every query in the query file once on the chosen warehouse, and lists any that fail. | A few minutes |
 | `latency` | Stops and restarts the chosen warehouse, then runs every query 4 times, one at a time. Round 1 is the first touch; rounds 2 to 4 are warm. | 10 to 40 minutes |
-| `load` | Sends queries to the chosen warehouse at a fixed rate, many at once, for 15 minutes. At 1x the rate is your busiest minute so far. | About 17 to 20 minutes |
+| `load` | Sends queries to the chosen warehouse at a fixed rate, many at once, for 2 or 15 minutes. At 1x the rate is your busiest minute so far. | Selected duration plus warm-up and cleanup |
 
 ### What `poc_results` shows
 
 | Table | What it shows |
 |---|---|
 | 1. Latency | Per query and time window: first touch, median and slowest warm run on each warehouse, timeouts, and whether row counts match |
-| 2. Load | Per load test: queries sent, answered, timed out, p50, p95, p99, time queued, and the most queries in flight |
+| 2. Load | Per load test: client outcomes and wait percentiles, server timings and history coverage, and peak client waits |
 | 3. Cost | DBUs per POC warehouse per day, with list cost |
 
 ## How the measurements work
 
-- Each query goes to the warehouse through the [Databricks SQL Statement Execution API](https://docs.databricks.com/aws/en/dev-tools/sql-execution-tutorial), the way an application sends it. Any query still running at your client timeout is canceled and counted as timed out, the way your application would see it.
+- Each query goes to the warehouse through the [Databricks SQL Statement Execution API](https://docs.databricks.com/aws/en/dev-tools/sql-execution-tutorial), the way an application sends it. The harness uses a monotonic client deadline. PENDING or RUNNING at that deadline counts as timed out. It then requests cancellation and checks the server state for a separate 5-second cleanup budget. A late server success remains a client timeout.
 - Every run is made unique, so the result cache can't answer. The tests time the engine, not a stored answer.
-- Timing comes from each warehouse's own [query history](https://docs.databricks.com/aws/en/admin/system-tables/query-history), not from the notebook's stopwatch. DBUs come from the billing system table. Anyone who runs the same queries the same way gets the same numbers.
+- Client outcomes and wait times come from the harness log; client waits exclude cleanup. Server execution and queue times come from [query history](https://docs.databricks.com/aws/en/admin/system-tables/query-history). DBUs come from the billing system table. These measurements answer different questions and are labeled separately.
 - For every query, the row counts from the two warehouses are compared.
 
 ## What happens when you click Run all
@@ -51,17 +51,17 @@ In every mode, `poc_run_test`:
 1. Reads the boxes at the top of the notebook, and the query file in its own folder.
 2. Finds `poc-dbsql` and `poc-rt` by name. It never starts, stops or queries any other warehouse.
 3. Wraps each query so it returns one extra column with a unique tag (`poc_run_tag`). The answer is otherwise unchanged, but the result cache can't serve it, so every run is timed on the engine.
-4. Sends each query to the chosen warehouse through the Statement Execution API, and waits up to the client timeout (box 7). A query still running then is canceled and counted as timed out.
-5. Writes one row per query run to the log table: the run ID, the query label, the warehouse, the statement ID, the state, the rows returned, and the notebook's own start and end times.
+4. Sends each query to the chosen warehouse through the Statement Execution API, and waits up to the client timeout (box 7). A query still pending or running then is counted as timed out; cancellation is requested and checked separately.
+5. Writes one row per query run to the log table: the run ID, the query label, the warehouse, the statement ID, the client outcome, initial and last observed server states, full API errors, cancellation diagnostics, configured warehouse limits, row counts, and client timestamps.
 
 Then, by mode:
 
 - **check** looks at the settings, both warehouses, your permissions, the log table and the query file. The only query it sends is `SELECT 1`, to confirm you can use each warehouse.
 - **smoke** runs each query once.
 - **latency** stops and restarts the warehouse first, so round 1 is a true first touch, then runs every query 4 times, one at a time.
-- **load** first runs each query once as a warm-up, which isn't counted. Then it sends queries on a fixed schedule, cycling through the query file: the next query goes out on time whether or not earlier ones have finished, the way real users send them. The rate is your busiest minute (box 6) times the load rate (box 3). It prints progress every minute, and warns if it couldn't keep up with the schedule.
+- **load** first runs each query once as a warm-up, which isn't counted. A failed or timed-out warm-up stops the load test and saves its diagnostics. Otherwise it sends queries on a fixed schedule, cycling through the query file: the next query goes out on time whether or not earlier ones have finished, the way real users send them. The rate is your busiest minute (box 6) times the load rate (box 3). It prints progress every minute, and warns if it couldn't keep up with the schedule.
 
-`poc_results` then joins the log table to each warehouse's own query history on the statement ID, so every time it reports is the server's, including time spent waiting in the queue. Cost comes from the billing system table.
+`poc_results` shows client outcomes immediately and joins server timings when query history arrives. Client percentiles include answered and timed-out requests; request errors and legacy unknown outcomes are counted separately. A server FINISHED record never overrides a logged client timeout. Cost comes from the billing system table.
 
 ## What you need first
 
@@ -162,11 +162,25 @@ Then run these in order:
 
 ### 5. Read the results
 
-1. Wait 15 to 30 minutes after a test ends, because the query history takes that long to catch up.
-2. Open `poc_results`, connect it to **Serverless**, set **1. Log table** to the same table, and click **Run all**. If it says the query history isn't complete yet, wait 10 minutes and run it again.
+1. Client outcomes and diagnostics are available as soon as the harness saves its log. Wait 15 to 30 minutes before interpreting server timings, because query history arrives later.
+2. Open `poc_results`, connect it to **Serverless**, set **1. Log table** to the same table, and click **Run all**. If server history is incomplete, the notebook still shows client results; wait 10 minutes and rerun for server timings.
 3. Boxes **2** and **3** choose which latency runs to compare. `latest` uses the most recent run on each warehouse. To compare a specific run, for example a rerun after a change, paste its Run ID.
 4. For cost, run `poc_results` again the day after the load tests, because billing data arrives a few hours late.
 5. Download each table as CSV with the download icon under it.
+
+## Updating an existing workspace to version 2026-11-09
+
+1. Save a separate copy of your populated `poc_queries.sql`. Pull `main` in the Databricks Git folder, or replace **both** notebooks by importing their latest `.py` files. Keep your populated query file in the notebooks' folder. Discard only incidental notebook environment changes when resolving a Git-folder pull.
+2. Run `poc_run_test` with **Mode = check**. Confirm the printed version is **2026-11-09** and the report ends with **READY**. Check adds nullable diagnostics to a compatible existing log table and preserves old rows. If ALTER TABLE is denied, ask the table owner to run the upgrade or choose a new log table.
+3. Run **smoke** on each warehouse. Every query must answer before applying load.
+4. Run **load / poc-rt / 1x / 2 minutes**, with your original busiest-minute and client-timeout settings. For example, 543/min means 9.05 queries/s continuously for two minutes, or 1,086 attempted requests. This is a diagnostic run; use 15-minute runs on both warehouses for the comparison.
+5. Open `poc_results` immediately. Share the Run ID, grouped client outcome/error/cleanup diagnostics and the recorded warehouse settings. If cleanup is unconfirmed, check Query History for active work before another run.
+
+This version fixes deadline handling and reporting. It does not change warehouse sizing or autoscaling. A configured maximum DBU/h is a ceiling, not a measurement of live compute; use the warehouse Monitoring page to observe scaling during the test.
+
+Historical RUNNING/PENDING rows without an explicit client outcome appear as **Legacy unknown**. Their eventual server state cannot establish whether the application received an answer before its deadline. Rerun them with the updated harness for a valid deadline comparison.
+
+A network failure before a statement ID is returned may leave a submission on the server. The harness records that uncertainty and does not resubmit. Socket timeouts are best effort: a delayed network operation can outlast its budget, but never turn a late response into an on-time answer. Cleanup time and any response overrun beyond the client deadline are logged separately.
 
 ## Rules for the whole POC
 
@@ -180,7 +194,7 @@ Then run these in order:
 
 - The `check` mode prints OK, WARN or FIX for each item. Every FIX line says what to do.
 - A query that times out on `poc-dbsql` even when nothing else is running needs a narrower window or tuning.
-- An error only on `poc-rt` means the query uses something Lakehouse//RT doesn't support yet. See the limitations in the [Lakehouse Real-Time documentation](https://docs.databricks.com/aws/en/compute/sql-warehouse/real-time).
+- An error only on `poc-rt` needs its error code and message checked; possible causes include capacity, connectivity, or unsupported SQL. See the limitations in the [Lakehouse Real-Time documentation](https://docs.databricks.com/aws/en/compute/sql-warehouse/real-time).
 - The Troubleshooting section of [RUNBOOK.md](RUNBOOK.md) covers the rest.
 
 ## About this kit
@@ -188,3 +202,7 @@ Then run these in order:
 This kit is provided as-is to help you run a proof of concept. It isn't an official Databricks product. For help with a POC, contact your Databricks account team.
 
 It's licensed under the Databricks License: see [LICENSE.md](LICENSE.md). To report a security issue, see [SECURITY.md](SECURITY.md).
+
+## Local regression checks
+
+Run `python3 -m unittest discover -s tests -v`. The tests use a controlled clock and API boundary; no workspace credentials or PySpark installation are needed.

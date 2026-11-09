@@ -17,7 +17,7 @@ There are three tests:
 | Load | What happens at your busiest minute's query rate (box 6) and at twice that rate: answered, timed out at your client timeout (box 7), p95, time queued | Test week 2 |
 | Cost | DBUs each warehouse used, from the billing system table | The day after the load tests |
 
-Every number comes from each warehouse's own query history and the billing system table, not from the notebook's stopwatch. Anyone who follows the same steps on the same queries gets the same numbers.
+Client outcomes and wait times come from the harness log. Server execution and queue times come from query history, and DBUs come from the billing system table.
 
 **Who does what**
 
@@ -52,6 +52,8 @@ The kit has three files. You don't change the two notebooks; you only fill in th
 6. **Write down every Run ID** in the test log at the end of this runbook. The notebook prints it at the end of each run.
 
 ---
+
+For an existing installation, follow [Updating an existing workspace](README.md#updating-an-existing-workspace-to-version-2026-11-09) first. Replace both notebooks, keep your query file, run check, smoke, then a 1x two-minute diagnostic before the full tests.
 
 ## Part A: Setup (readiness week, once)
 
@@ -184,7 +186,7 @@ The rules that matter most:
 If a query isn't OK:
 
 - **TIMED OUT on poc-dbsql:** the query takes longer than the client timeout even on an idle warehouse. Narrow its window or optimize it with Databricks.
-- **An error only on poc-rt:** the query uses something Lakehouse//RT doesn't support yet. Send the error to Databricks; together you'll rewrite or remove it.
+- **An error only on poc-rt:** send its full error code and message to Databricks. Possible causes include capacity, connectivity, or unsupported SQL.
 - **An error on both:** the query itself has a problem. Fix it in the query file.
 
 ### A10. Check and tune the dashboard tables (POC engineer, with Databricks)
@@ -206,7 +208,7 @@ Setup is complete when the check says READY, every query is OK on both warehouse
 
 ## Part B: Latency test (test week 1)
 
-The notebook stops and restarts the warehouse, then runs every query 4 times, one at a time. Round 1 is the **first touch**, with nothing cached on the warehouse yet. Rounds 2 to 4 are **warm**. Like your application, any query still running at the client timeout (box 7) is canceled and counted as timed out. The result cache can't answer, because every run is made unique.
+The notebook stops and restarts the warehouse, then runs every query 4 times, one at a time. Round 1 is the **first touch**, with nothing cached on the warehouse yet. Rounds 2 to 4 are **warm**. Any query still pending or running at the client timeout (box 7) is counted as timed out. Cancellation is requested, with a separate 5-second confirmation budget; late server completion remains a client timeout. The result cache can't answer, because every run is made unique.
 
 1. Make sure no other test is running on either POC warehouse.
 2. In `poc_run_test`, set **1. Mode** to `latency` and **2. Warehouse** to `poc-dbsql`. Click **Run all**.
@@ -214,7 +216,7 @@ The notebook stops and restarts the warehouse, then runs every query 4 times, on
 4. Set **2. Warehouse** to `poc-rt`, click **Run all**, and wait for **DONE**. This one is usually much faster.
 5. Write both Run IDs in the test log.
 6. **Wait 15 to 30 minutes.** The query history takes that long to catch up.
-7. Open the `poc_results` notebook. Choose **Serverless** in the compute menu. Set **1. Log table** to the same name as before, and leave boxes **2** and **3** as `latest`. Click **Run all**. If it stops and says the query history isn't complete yet, wait 10 minutes and click **Run all** again.
+7. Open the `poc_results` notebook. Choose **Serverless** in the compute menu. Set **1. Log table** to the same name as before, and leave boxes **2** and **3** as `latest`. Click **Run all**. Client results remain available while query history is incomplete. Wait 10 minutes and rerun before interpreting server timings.
 8. **Table 1. Latency** has one row per query and window. It gives first touch, median and slowest warm time for each warehouse (in seconds), timeouts, and **Rows match**.
 9. Download Table 1: click the download icon under the table and choose CSV. Send the CSV to Databricks; the headline numbers go in the Result column of the POC plan's success criteria.
 10. Check **Rows match** on every row, as explained below.
@@ -231,7 +233,7 @@ To repeat a latency test, for example after fixing a query, just run it again. `
 
 ## Part C: Load tests (test week 2)
 
-The notebook sends queries to the warehouse at a fixed rate, cycling through the query file. At 1x the rate is your busiest minute so far, the number in box 6. At 2x it's twice that, and at 5x five times. Many queries run at once, and each one is canceled at the client timeout (box 7), like your application. First, every query runs once as a warm-up, which isn't counted.
+The notebook sends queries to the warehouse at a fixed rate, cycling through the query file. At 1x the rate is your busiest minute so far, the number in box 6. At 2x it's twice that, and at 5x five times. Many queries run at once, and each client wait ends at the timeout (box 7). Cancellation is requested for unfinished statements and checked separately. First, every query runs once as a warm-up, which isn't counted. If any warm-up fails or times out, the load test stops and saves its diagnostics.
 
 Run these one at a time, in this order. Each takes about 17 to 20 minutes.
 
@@ -260,11 +262,11 @@ When all the load tests are done:
 
 The columns that matter most in Table 2:
 
-- **Timed out:** canceled at the client timeout. The target is 0.
-- **Answered (%):** the share answered within 30 seconds.
-- **p95:** the slowest 1 in 20 queries, in seconds, compared with the target in the success criteria.
-- **p95 time queued:** time spent waiting for the warehouse; near 0 means no queueing.
-- **Peak in flight:** the most queries running at once.
+- **Timed out:** the client deadline expired, or the server reported an explicit timeout. The target is 0. This does not prove the server canceled the query.
+- **Answered (%):** the share observed successful within the timeout in box 7. Late server successes are excluded.
+- **Client p95:** the 95th percentile of answered and timed-out client waits, excluding cleanup. Errors and legacy unknowns are reported separately. A value at the timeout indicates requests hit the deadline; it does not measure their eventual server completion time.
+- **Server p95 time queued:** queue time in the terminal history records available so far. Check history coverage before interpreting it; missing rows are not treated as zero.
+- **Peak client waits:** the most requests waiting at once in the harness. This excludes cleanup and does not measure server concurrency.
 
 ---
 
@@ -299,8 +301,10 @@ Billing data takes a few hours to arrive, so do this the next day.
 | FIX: query file | A problem in `poc_queries.sql`; the line says what | Fix that line, then run the check again |
 | STOPPED: Couldn't stop poc-… | You don't have Can manage on the warehouse | Ask the workspace admin (A2 step 4, A3 step 4) |
 | Smoke test: TIMED OUT on poc-dbsql | The query takes longer than the client timeout on an idle warehouse | Narrow the window or optimize it with Databricks |
-| Smoke test: an error only on poc-rt | A feature Lakehouse//RT doesn't support yet | Send the error to Databricks |
-| Results: the query history isn't complete yet | Normal; it usually takes 15 to 30 minutes, sometimes longer | Wait 10 minutes, then click Run all again. If it's still not complete 2 hours after the test, tell Databricks |
+| Smoke test: an error only on poc-rt | Requires the full error to distinguish SQL support, capacity and connectivity | Send the error code and message to Databricks |
+| Results: server timing is incomplete | History usually takes 15 to 30 minutes to arrive | Client results and diagnostics remain available. Wait 10 minutes and rerun before interpreting server timing |
+| Load test: cleanup unconfirmed or no statement ID | Cancellation could not be verified, or the submission response was lost | Check Query History for active work before another run; share the Run ID and full diagnostics with Databricks |
+| Legacy unknown | An older harness logged a nonterminal response without a client outcome | Keep the historical record and rerun with the updated harness |
 | Results: Rows match says No | The two warehouses returned different row counts | Compare that query on both in the SQL editor; tell Databricks |
 | Results: Table 3 says no billing rows yet | Billing takes a few hours | Run it again the next day |
 | Load test: WARNING about queries sent late | The notebook couldn't keep up with the rate | Tell Databricks |
@@ -329,9 +333,9 @@ Billing data takes a few hours to arrive, so do this the next day.
 
 | Setting | Value | Why |
 |---|---|---|
-| Query timeout | Box 7 (default 30 seconds), then canceled | Your application's client timeout. The Statement Execution API allows 5 to 50 seconds |
+| Query timeout | Box 7 (default 30 seconds), then cancellation requested | Monotonic client deadline; cancellation checked separately for up to 5 seconds |
 | Latency rounds | 4 per query; round 1 is first touch | One cold run and three warm runs per query |
 | Load rate, 1x | Box 6 | Your busiest minute so far, from the query history (the README has the SQL) |
 | Result cache | Can't answer | Each run adds a unique literal column, so every run is timed on the engine |
-| Timing | Server-side, from `system.query.history` | Includes time waiting in the warehouse's queue; network time isn't counted |
+| Timing | Client waits from the log; server timing from `system.query.history` | Client waits include API/network time and exclude cleanup; server timing includes queue time |
 | Row counts | From each run's result | Used for the Rows match check |
