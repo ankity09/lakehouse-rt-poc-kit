@@ -27,7 +27,7 @@ Everything runs inside your Databricks workspace, as you, with your permissions.
 | `check` | Checks your settings, the two POC warehouses, your permissions, the log table and the query file, and creates or upgrades the log table. Sends SELECT 1 to each warehouse. | 1 to 3 minutes |
 | `smoke` | Runs every query in the query file once on the chosen warehouse, and lists any that fail. | A few minutes |
 | `latency` | Stops and restarts the chosen warehouse, then runs every query 4 times, one at a time. Round 1 is the first touch; rounds 2 to 4 are warm. | 10 to 40 minutes |
-| `load` | Sends queries to the chosen warehouse at a fixed rate, many at once, for 2 or 15 minutes. At 1x the rate is your busiest minute so far. | Selected duration plus warm-up and cleanup |
+| `load` | Optionally ramps from a low rate, then holds the target for 2 or 15 minutes. At 1x the target is your busiest minute so far. | Target duration plus ramp, warm-up and cleanup |
 
 ### What `poc_results` shows
 
@@ -59,7 +59,7 @@ Then, by mode:
 - **check** looks at the settings, both warehouses, your permissions, the log table and the query file. The only query it sends is `SELECT 1`, to confirm you can use each warehouse.
 - **smoke** runs each query once.
 - **latency** stops and restarts the warehouse first, so round 1 is a true first touch, then runs every query 4 times, one at a time.
-- **load** first runs each query once as a warm-up, which isn't counted. A failed or timed-out warm-up stops the load test and saves its diagnostics. Otherwise it sends queries on a fixed schedule, cycling through the query file: the next query goes out on time whether or not earlier ones have finished, the way real users send them. The rate is your busiest minute (box 6) times the load rate (box 3). It prints progress every minute, and warns if it couldn't keep up with the schedule.
+- **load** first runs each query once as a warm-up, which isn't counted. A failed or timed-out warm-up stops the test and saves its diagnostics. It then cycles equally through the query file, sending each query independently of earlier completions. **8. Load pattern** chooses an immediate target rate (`constant`, the default) or a gradual increase (`ramp`). Box 4 is the full time at target, excluding the ramp. The target is box 6 times box 3, divided by 60. Progress shows each stage and its UTC start.
 
 `poc_results` shows client outcomes immediately and joins server timings when query history arrives. Client percentiles include answered and timed-out requests; request errors and legacy unknown outcomes are counted separately. A server FINISHED record never overrides a logged client timeout. Cost comes from the billing system table.
 
@@ -146,6 +146,15 @@ In `poc_run_test`, set these boxes once. The notebook remembers them.
 | **5. Log table** | Your log table, for example `your_catalog.lakehouse_rt_poc.poc_runs` |
 | **6. Busiest minute** | Your busiest minute so far, in queries. Needed for the load tests |
 | **7. Client timeout** | Your application's client timeout, in seconds (5 to 50) |
+| **8. Load pattern** | `constant` for an immediate target-rate test, or `ramp` for a gradual increase |
+| **9. Ramp starting queries/sec** | `0.2` starts at one query every five seconds. Must be positive and no higher than the selected target. Ignored for constant |
+| **10. Seconds per ramp step** | `60` holds each step for one minute before doubling. Allowed range 5–600 seconds. Ignored for constant |
+
+For example, with a busiest minute of 543, **1x / 2 minutes / ramp / 0.2 / 60** sends 0.2, 0.4, 0.8, 1.6, 3.2 and 6.4 queries/sec for one minute each, then 9.05 queries/sec for two minutes. That is a six-minute ramp (756 requests) plus a two-minute target hold (1,086 requests), plus warm-up and cleanup. These doubling steps are the kit's configurable test design, not a replay of production traffic. Choose timings that match the traffic pattern you want to evaluate. Very small starting rates needing more than 60 steps are rejected.
+
+Load mode starts the warehouse if needed; it does not restart it. After a scheduler pause, arrival slots more than one request interval overdue (at most one second) are skipped instead of replayed as a catch-up burst. The test continues on its original clock and reports skipped slots, expected versus attempted counts, and late worker starts. Any gap means the requested load was not fully achieved.
+
+Use the same pattern, ramp settings and target duration on both warehouses. The results notebook's main Load table covers the **target hold only**; the separate Load stages table shows the ramp and target outcomes at each rate, with expected counts and UTC start times. Requests from one stage may remain active into the next. A gradual ramp tests a different arrival pattern from an immediate peak and does not guarantee that the warehouse can sustain the target.
 
 Then run these in order:
 
@@ -168,15 +177,15 @@ Then run these in order:
 4. For cost, run `poc_results` again the day after the load tests, because billing data arrives a few hours late.
 5. Download each table as CSV with the download icon under it.
 
-## Updating an existing workspace to version 2026-11-09
+## Updating an existing workspace to version 2026-11-13
 
 1. Save a separate copy of your populated `poc_queries.sql`. Pull `main` in the Databricks Git folder, or replace **both** notebooks by importing their latest `.py` files. Keep your populated query file in the notebooks' folder. Discard only incidental notebook environment changes when resolving a Git-folder pull.
-2. Run `poc_run_test` with **Mode = check**. Confirm the printed version is **2026-11-09** and the report ends with **READY**. Check adds nullable diagnostics to a compatible existing log table and preserves old rows. If ALTER TABLE is denied, ask the table owner to run the upgrade or choose a new log table.
+2. Run `poc_run_test` with **Mode = check**. Confirm the printed version is **2026-11-13** and the report ends with **READY**. Check adds nullable diagnostics and ramp metadata to a compatible existing log table and preserves old rows. If ALTER TABLE is denied, ask the table owner to run the upgrade or choose a new log table.
 3. Run **smoke** on each warehouse. Every query must answer before applying load.
-4. Run **load / poc-rt / 1x / 2 minutes**, with your original busiest-minute and client-timeout settings. For example, 543/min means 9.05 queries/s continuously for two minutes, or 1,086 attempted requests. This is a diagnostic run; use 15-minute runs on both warehouses for the comparison.
-5. Open `poc_results` immediately. Share the Run ID, grouped client outcome/error/cleanup diagnostics and the recorded warehouse settings. If cleanup is unconfirmed, check Query History for active work before another run.
+4. For a ramp diagnostic, run **load / poc-rt / 1x / 2 minutes** with **8 = ramp**, **9 = 0.2**, **10 = 60**, and your original busiest-minute and client-timeout settings. With 543/min this takes eight minutes after warm-up, excluding cleanup. Set **8 = constant** to repeat the earlier immediate-peak test. Use 15-minute target holds on both warehouses for the comparison.
+5. Open `poc_results` immediately. Share the Run ID, main Load row, Load stages table, grouped client outcome/error/cleanup diagnostics and recorded warehouse settings. Check attempted versus expected counts: partial phases cannot establish sustained performance. If cleanup is unconfirmed, check Query History for active work before another run.
 
-This version fixes deadline handling and reporting. It does not change warehouse sizing or autoscaling. A configured maximum DBU/h is a ceiling, not a measurement of live compute; use the warehouse Monitoring page to observe scaling during the test.
+This version adds optional ramping and stage reporting while preserving the client deadline and cancellation behavior. It does not change warehouse sizing or autoscaling. A configured maximum DBU/h is a ceiling, not a measurement of live compute; use the warehouse Monitoring page to observe scaling during the test.
 
 Historical RUNNING/PENDING rows without an explicit client outcome appear as **Legacy unknown**. Their eventual server state cannot establish whether the application received an answer before its deadline. Rerun them with the updated harness for a valid deadline comparison.
 

@@ -233,9 +233,13 @@ To repeat a latency test, for example after fixing a query, just run it again. `
 
 ## Part C: Load tests (test week 2)
 
-The notebook sends queries to the warehouse at a fixed rate, cycling through the query file. At 1x the rate is your busiest minute so far, the number in box 6. At 2x it's twice that, and at 5x five times. Many queries run at once, and each client wait ends at the timeout (box 7). Cancellation is requested for unfinished statements and checked separately. First, every query runs once as a warm-up, which isn't counted. If any warm-up fails or times out, the load test stops and saves its diagnostics.
+The notebook sends queries on a schedule, cycling equally through the query file. At 1x the target rate is your busiest minute so far, the number in box 6. At 2x it's twice that, and at 5x five times. Many queries run at once, and each client wait ends at the timeout (box 7). Cancellation is requested for unfinished statements and checked separately. First, every query runs once as a warm-up, which isn't counted. If any warm-up fails or times out, the load test stops and saves its diagnostics. Load mode does not restart the warehouse.
 
-Run these one at a time, in this order. Each takes about 17 to 20 minutes.
+Choose **8. Load pattern** before testing. `constant` (the default) starts at the target immediately. `ramp` starts at **9. Ramp starting queries/sec** (default `0.2`, one every five seconds), doubles every **10. Seconds per ramp step** (default `60`), and caps at the target. **4. Minutes at target** is the full target hold, after the ramp. Starting rate and step length are configurable; step length must be 5–600 seconds and the starting rate must not exceed the target. Use identical settings on both warehouses.
+
+For a busiest minute of 543, a 1x ramp uses one minute each at 0.2, 0.4, 0.8, 1.6, 3.2 and 6.4 queries/sec, then holds 9.05 queries/sec for the selected 2 or 15 minutes. The two-minute diagnostic therefore takes eight minutes after warm-up, plus cleanup. The ramp and target hold contain 756 and 1,086 requests respectively. These steps are a test design; confirm their timing matches the customer scenario. Ramping does not guarantee that the target can be sustained.
+
+Run these one at a time, in this order. Add ramp duration, warm-up and cleanup to the minutes shown.
 
 | Step | 1. Mode | 2. Warehouse | 3. Load rate | 4. Minutes |
 |---|---|---|---|---|
@@ -248,16 +252,16 @@ Run these one at a time, in this order. Each takes about 17 to 20 minutes.
 For each step:
 
 1. Make sure no other test is running on either POC warehouse.
-2. In `poc_run_test`, set the four boxes as in the table, and click **Run all**.
+2. In `poc_run_test`, set boxes 1–4 as in the table. Set box 8 to the agreed pattern and boxes 9–10 for a ramp. Click **Run all**.
 3. The notebook prints progress every minute: sent, answered, timed out, errors. Leave it open and wait for **DONE**.
 4. Near the end of the test, open **Compute**, then **SQL warehouses**, then the warehouse, then the **Monitoring** tab. Take a screenshot showing running queries, queued queries and clusters.
-5. If the notebook prints a WARNING that queries were sent late, tell Databricks: the notebook couldn't keep up, so that run understates the load.
+5. If the notebook reports skipped arrival slots or late starts, tell Databricks. It skips overdue slots after scheduling pauses and continues on the original clock, without replaying missed arrivals as a burst. A gap between expected and attempted counts means the requested load was not fully achieved.
 6. Write the Run ID in the test log.
 
 When all the load tests are done:
 
 1. Wait 15 to 30 minutes, then open `poc_results` and click **Run all** (same settings as before).
-2. Find **Table 2. Load**: one row per load test. The columns that matter most are explained below.
+2. Find **Table 2. Load**: one row per load test, covering the target hold only. The **Load stages** table below it shows each ramp step and the target hold separately. Requests can overlap stage boundaries. Use the main table to compare sustained target performance, and the stage table to see where timeouts begin. Stage start times are UTC for alignment with Monitoring. Legacy constant-rate runs remain readable.
 3. Download Table 2 as CSV and send it to Databricks; the headline numbers go in the Result column of the POC plan's success criteria.
 
 The columns that matter most in Table 2:
@@ -336,6 +340,7 @@ Billing data takes a few hours to arrive, so do this the next day.
 | Query timeout | Box 7 (default 30 seconds), then cancellation requested | Monotonic client deadline; cancellation checked separately for up to 5 seconds |
 | Latency rounds | 4 per query; round 1 is first touch | One cold run and three warm runs per query |
 | Load rate, 1x | Box 6 | Your busiest minute so far, from the query history (the README has the SQL) |
+| Load pattern | Box 8: constant or ramp | Constant starts at target; ramp doubles from box 9 every box 10 seconds, then holds target for the minutes in box 4 |
 | Result cache | Can't answer | Each run adds a unique literal column, so every run is timed on the engine |
 | Timing | Client waits from the log; server timing from `system.query.history` | Client waits include API/network time and exclude cleanup; server timing includes queue time |
 | Row counts | From each run's result | Used for the Rows match check |

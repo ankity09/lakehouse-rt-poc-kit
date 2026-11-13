@@ -1,7 +1,10 @@
 """Exercise the standalone notebooks without a Databricks/PySpark dependency."""
 import ast
+import contextlib
 import datetime as dt
+import io
 import json
+import math
 from pathlib import Path
 import statistics
 import types
@@ -247,6 +250,35 @@ class SummaryAndSchemaTests(unittest.TestCase):
 
 
 class ResultsCompatibilityTests(unittest.TestCase):
+    def test_legacy_terminal_server_states_remain_confirmed(self):
+        import sqlite3
+        ns = notebook_functions('poc_results.py')
+        self.assertTrue(callable(ns.get('observed_final_state_sql')), 'use known legacy terminal states when final_state is absent')
+        db = sqlite3.connect(':memory:')
+        db.execute('CREATE TABLE log (state TEXT, final_state TEXT)')
+        db.executemany('INSERT INTO log VALUES (?,?)', [('CANCELED', None), ('FAILED', None),
+                       ('RUNNING', None), ('RUNNING', 'CANCELED'), ('SUCCEEDED', None)])
+        expr = ns['observed_final_state_sql']({'state', 'final_state'})
+        self.assertEqual([r[0] for r in db.execute('SELECT ' + expr + ' FROM log')],
+                         ['CANCELED', 'FAILED', None, 'CANCELED', 'SUCCEEDED'])
+        expr = ns['observed_final_state_sql']({'state'})
+        self.assertEqual([r[0] for r in db.execute('SELECT ' + expr + ' FROM log')],
+                         ['CANCELED', 'FAILED', None, None, 'SUCCEEDED'])
+        db.close()
+
+    def test_incomplete_ramp_cannot_look_like_a_complete_load_run(self):
+        ns = notebook_functions('poc_results.py', math=math, json=json)
+        self.assertTrue(callable(ns.get('load_schedule_coverage')), 'report planned stages that have no logged attempts')
+        config = json.dumps({'stages': [{'qps': 0.2, 'seconds': 60}, {'qps': 9.05, 'seconds': 120}]})
+        result = ns['load_schedule_coverage']([{'Run': 'partial', 'Queries attempted': 12}], {'partial': config})
+        self.assertEqual(result, [{'Run': 'partial', 'Expected total attempts': 1098,
+                                   'Logged attempts': 12, 'Schedule complete': False}])
+        complete = ns['load_schedule_coverage']([{'Run': 'full', 'Queries attempted': 12},
+                                                 {'Run': 'full', 'Queries attempted': 1086}], {'full': config})
+        self.assertTrue(complete[0]['Schedule complete'])
+        self.assertEqual(ns['load_schedule_coverage']([], {'no-attempts': config})[0]['Logged attempts'], 0)
+        self.assertEqual(ns['load_schedule_coverage']([{'Run': 'legacy', 'Queries attempted': 12}], {}), [])
+
     def test_warmup_only_run_is_not_selected_as_a_completed_load_test(self):
         ns = notebook_functions('poc_results.py')
         self.assertTrue(callable(ns.get('select_load_runs')), 'select actual load runs independently of warm-up rows')
@@ -283,9 +315,10 @@ class WarmupTests(unittest.TestCase):
             raise RuntimeError(message)
         ns = notebook_functions('poc_run_test.py', time=clock, HOST='https://example.invalid',
             TIMEOUT_SECONDS=30, CLEANUP_SECONDS=5, POLL_SECONDS=1, statistics=statistics, re=__import__('re'),
-            dt=dt, json=json, API=Session(clock, Response('FAILED', error={'error_code': 'BAD_SQL', 'message': 'bad query'})),
+            dt=dt, json=json, math=math, API=Session(clock, Response('FAILED', error={'error_code': 'BAD_SQL', 'message': 'bad query'})),
             BLOCKS=[block], RATE_MULTIPLIERS={'1x': 1}, LOAD_RATE='1x', BUSIEST_MINUTE_QUERIES=60,
             MINUTES=2, RUN_ID='test', MODE='load', KIT_VERSION='test', USER='test')
+        ns.update(LOAD_PATTERN='constant', RAMP_START_QPS=0.2, RAMP_STEP_SECONDS=60)
         ns.update(start_and_wait=lambda w: None, write_log=lambda rows: saved.extend(rows),
                   stop=stop, new_session=lambda *args: sessions.append(args))
         with self.assertRaisesRegex(RuntimeError, 'Warm-up'):
@@ -294,6 +327,135 @@ class WarmupTests(unittest.TestCase):
         self.assertEqual(saved[0][2], 'warmup')
         self.assertEqual(saved[0][25], 'ERROR')
         self.assertEqual(sessions, [])
+
+
+class RampTests(unittest.TestCase):
+    def setUp(self):
+        self.ns = notebook_functions('poc_run_test.py', math=math)
+
+    def stages(self, pattern='ramp', target=9.05, start=0.2, seconds=60):
+        self.assertIn('build_load_stages', self.ns, 'define a reproducible ramp before dispatching queries')
+        return self.ns['build_load_stages'](target, 120, pattern, start, seconds)
+
+    def test_ramp_starts_at_one_every_five_seconds_and_caps_at_target(self):
+        stages = self.stages()
+        self.assertEqual([s['qps'] for s in stages], [0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 9.05])
+        self.assertEqual([s['phase'] for s in stages], ['ramp'] * 6 + ['load'])
+        self.assertEqual([s['seconds'] for s in stages], [60] * 6 + [120])
+
+    def test_constant_preserves_original_duration_and_request_count(self):
+        stages = self.stages('constant')
+        self.assertEqual(len(stages), 1)
+        schedule = list(self.ns['load_schedule'](stages))
+        self.assertEqual(len(schedule), 1086)
+        self.assertEqual(schedule[0][0], 0)
+        self.assertLess(schedule[-1][0], 120)
+
+    def test_ramp_has_no_duplicate_boundaries_or_extra_target_requests(self):
+        stages = self.stages()
+        schedule = list(self.ns['load_schedule'](stages))
+        due = [t for t, _ in schedule]
+        self.assertEqual(len(schedule), 756 + 1086)
+        self.assertEqual(due[:3], [0, 5, 10])
+        self.assertTrue(all(a < b for a, b in zip(due, due[1:])))
+        hold = [(t, s) for t, s in schedule if s['phase'] == 'load']
+        self.assertEqual(len(hold), 1086)
+        self.assertEqual(hold[0][0], 360)
+        self.assertLess(due[-1], 480)
+
+    def test_custom_ramp_and_exact_target_do_not_add_a_target_step(self):
+        stages = self.stages(target=0.8, seconds=30)
+        self.assertEqual([(s['qps'], s['seconds']) for s in stages], [(0.2, 30), (0.4, 30), (0.8, 120)])
+        self.assertEqual(len(self.stages(target=0.2)), 1)
+
+    def test_fractional_counts_use_half_open_stage_intervals(self):
+        stages = self.stages(target=0.21, start=0.1, seconds=5)
+        schedule = list(self.ns['load_schedule'](stages))
+        self.assertEqual(len(schedule), 1 + 1 + 26)
+        self.assertEqual([t for t, _ in schedule][:3], [0, 5, 10])
+
+    def test_bad_ramp_settings_fail_before_any_submission(self):
+        for kwargs in [dict(start=0), dict(start=-1), dict(start=float('nan')),
+                       dict(start=float('inf')), dict(start=10), dict(seconds=0),
+                       dict(seconds=4), dict(seconds=601), dict(target=0), dict(pattern='other')]:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.stages(**kwargs)
+
+    def test_constant_ignores_unused_ramp_fields(self):
+        self.assertEqual(len(self.stages('constant', start=float('nan'), seconds=0)), 1)
+
+
+class LoadDispatchTests(unittest.TestCase):
+    def run_load(self, clock=None):
+        clock = clock or Clock()
+        saved, submitted = [], []
+        session = Session(clock, Response('SUCCEEDED'))
+        session.close = lambda: None
+        block = {'query_id': 'Q01', 'window': 'typical', 'variant': 't1', 'label': 'Q01 typical t1', 'sql': 'SELECT 1'}
+        blocks = [block, {**block, 'variant': 't2', 'label': 'Q01 typical t2'}]
+        class Executor:
+            def __init__(self, **kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def submit(self, fn, *args):
+                submitted.append(args)
+                fn(*args)
+                return types.SimpleNamespace(result=lambda: None)
+        ns = notebook_functions('poc_run_test.py', time=clock, HOST='https://example.invalid',
+            TIMEOUT_SECONDS=30, CLEANUP_SECONDS=5, POLL_SECONDS=1, statistics=statistics,
+            re=__import__('re'), dt=dt, json=json, math=math, threading=__import__('threading'),
+            ThreadPoolExecutor=Executor, API=session, BLOCKS=blocks, RATE_MULTIPLIERS={'1x': 1},
+            LOAD_RATE='1x', BUSIEST_MINUTE_QUERIES=543, MINUTES=2, RUN_ID='test', MODE='load',
+            KIT_VERSION='test', USER='test', LOAD_PATTERN='ramp', RAMP_START_QPS=0.2, RAMP_STEP_SECONDS=60)
+        ns.update(start_and_wait=lambda w: None, write_log=lambda rows: saved.extend(rows),
+                  new_session=lambda *args: session)
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = ns['mode_load']({'id': 'w', 'name': 'poc-rt'})
+        return summary, saved, submitted
+
+    def test_dispatch_rotates_queries_and_keeps_target_hold_separate(self):
+        summary, saved, submitted = self.run_load()
+        self.assertEqual(summary['sent'], 1842)
+        self.assertEqual(summary['target_hold']['queries'], 1086)
+        self.assertEqual([s['queries'] for s in summary['stages']], [12, 24, 48, 96, 192, 384, 1086])
+        self.assertEqual(len(saved), 1844)  # two warm-ups, then ramp and target
+        for seq, b, due, stage, stage_start in submitted:
+            self.assertEqual(b['variant'], 't1' if seq % 2 else 't2')
+        load = saved[2:]
+        self.assertEqual(load[0][20], load[0][21])
+        self.assertEqual(load[0][36:40], ('ramp', 1, 0.2, 60.0))
+        self.assertEqual(load[-1][36:40], ('ramp', 7, 9.05, 120.0))
+        self.assertTrue(all(r[7] == 9.05 and r[9] == 30 for r in load))
+        self.assertTrue(all(r[2] == 'ramp' for r in load[:756]))
+        self.assertTrue(all(r[2] == 'load' for r in load[756:]))
+        self.assertEqual(json.loads(load[0][41])['step_multiplier'], 2)
+
+    def test_scheduler_stall_reports_missing_arrivals_without_a_catchup_burst(self):
+        class StalledClock(Clock):
+            def sleep(self, seconds): self.now += seconds + 2
+        try:
+            summary, saved, _ = self.run_load(StalledClock())
+        except RuntimeError as error:
+            self.fail('A scheduler pause should skip missed arrivals and continue: ' + str(error))
+        self.assertGreater(summary['missed_arrivals'], 0)
+        self.assertEqual(summary['sent'] + summary['missed_arrivals'], 1842)
+        self.assertFalse(summary['schedule_complete'])
+
+    def test_subsecond_stall_at_target_skips_and_logs_missed_arrivals(self):
+        class StalledClock(Clock):
+            def sleep(self, seconds):
+                extra = 0.9 if self.now < 1362 <= self.now + seconds else 0
+                self.now += seconds + extra
+        try:
+            summary, saved, _ = self.run_load(StalledClock())
+        except RuntimeError as error:
+            self.fail('A subsecond scheduler pause should skip missed arrivals and continue: ' + str(error))
+        self.assertEqual(summary['missed_arrivals'], 8)
+        self.assertEqual(summary['sent'], 1834)
+        starts = [r[21] for r in saved if r[2] in ('load', 'ramp')]
+        self.assertTrue(all(a < b for a, b in zip(starts, starts[1:])))
+        self.assertEqual(summary['stages'][-1]['missed_arrivals'], 8)
+        self.assertEqual(summary['target_hold']['queries'], 1078)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ dbutils.widgets.text("3_rt_latency_run", "latest", "3. poc-rt latency run")
 
 import datetime as dt
 import json
+import math
 import re
 
 import pandas as pd
@@ -44,7 +45,7 @@ def in_job():
 
 IN_JOB = in_job()
 OUT = {}
-KIT_VERSION = "2026-11-09"
+KIT_VERSION = "2026-11-13"
 print(f"Lakehouse//RT POC results, version {KIT_VERSION}")
 
 
@@ -66,6 +67,20 @@ def select_load_runs(run_rows):
     return [r.run_id for r in run_rows if r.test_mode == "load" and r.queries > 0]
 
 
+def load_schedule_coverage(stage_rows, configs):
+    """Include unstarted stages when deciding whether a planned run finished sending."""
+    counts = {}
+    for row in stage_rows:
+        counts[row["Run"]] = counts.get(row["Run"], 0) + row["Queries attempted"]
+    coverage = []
+    for run_id, config in configs.items():
+        expected = sum(math.ceil(round(s["qps"] * s["seconds"], 9)) for s in json.loads(config)["stages"])
+        count = counts.get(run_id, 0)
+        coverage.append({"Run": run_id, "Expected total attempts": expected, "Logged attempts": count,
+                         "Schedule complete": count == expected})
+    return coverage
+
+
 def client_outcome_sql(columns):
     """Old nonterminal responses cannot establish the application outcome retroactively."""
     legacy = """CASE WHEN state = 'SUCCEEDED' AND client_seconds <= timeout_seconds THEN 'ANSWERED'
@@ -75,6 +90,11 @@ def client_outcome_sql(columns):
     return f"coalesce(client_outcome, {legacy})" if "client_outcome" in columns else legacy
 
 
+def observed_final_state_sql(columns):
+    terminal = "CASE WHEN state IN ('SUCCEEDED', 'FAILED', 'CANCELED', 'CLOSED') THEN state END"
+    return f"coalesce(final_state, {terminal})" if "final_state" in columns else terminal
+
+
 log_columns = set(spark.table(LOG).columns)
 def optional_column(name, sql_type="STRING"):
     return name if name in log_columns else f"CAST(NULL AS {sql_type})"
@@ -82,18 +102,24 @@ def optional_column(name, sql_type="STRING"):
 
 # A normalized subquery lets old tables and upgraded tables use the same reports.
 LOG = f"""(SELECT *, {client_outcome_sql(log_columns)} AS outcome,
-                  {optional_column('final_state')} AS observed_final_state,
+                  {observed_final_state_sql(log_columns)} AS observed_final_state,
                   {optional_column('cleanup_error')} AS cleanup_note,
                   {optional_column('warehouse_config')} AS config_snapshot,
                   {optional_column('error_code')} AS api_error_code,
                   {optional_column('http_status', 'INT')} AS api_http_status,
                   {optional_column('cancel_requested', 'BOOLEAN')} AS cancellation_requested,
-                  {optional_column('cancel_confirmed', 'BOOLEAN')} AS cancellation_confirmed
+                  {optional_column('cancel_confirmed', 'BOOLEAN')} AS cancellation_confirmed,
+                  coalesce({optional_column('load_pattern')}, 'constant') AS traffic_pattern,
+                  {optional_column('load_stage', 'INT')} AS stage_number,
+                  coalesce({optional_column('stage_qps', 'DOUBLE')}, target_qps) AS scheduled_qps,
+                  coalesce({optional_column('stage_seconds', 'DOUBLE')}, minutes * 60.0) AS scheduled_seconds,
+                  {optional_column('stage_start', 'TIMESTAMP')} AS scheduled_stage_start,
+                  {optional_column('load_config')} AS traffic_config
            FROM {LOG})"""
 
 runs = spark.sql(f"""
     SELECT run_id, test_mode, warehouse_name, load_rate, min(client_start) AS started_utc, max(client_end) AS ended_utc,
-           count_if(phase IN ('latency', 'load', 'smoke')) AS queries
+           count_if(phase IN ('latency', 'ramp', 'load', 'smoke')) AS queries
     FROM {LOG} GROUP BY ALL ORDER BY started_utc DESC""").toPandas()
 print(f"Runs in the log table {LOG_TABLE}:")
 display(runs)
@@ -135,6 +161,12 @@ OUT["diagnostics"] = diagnostics.to_dict(orient="records")
 if "warehouse_config" in log_columns:
     print("Warehouse settings recorded at run start (configured limits, not observed scaling):")
     display(spark.sql(f"SELECT DISTINCT run_id, config_snapshot FROM {LOG} ORDER BY run_id DESC"))
+LOAD_CONFIGS = {}
+if "load_config" in log_columns:
+    print("Load schedule recorded at run start (warm-up excluded; target minutes exclude the ramp):")
+    configs = spark.sql(f"SELECT DISTINCT run_id, traffic_config FROM {LOG} WHERE traffic_config IS NOT NULL ORDER BY run_id DESC").toPandas()
+    display(configs)
+    LOAD_CONFIGS = dict(zip(configs.run_id, configs.traffic_config))
 
 # Is the query history complete for these runs yet?
 if SELECTED:
@@ -251,17 +283,22 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Table 2. Load: one row per load test
+# MAGIC ## Table 2. Load: target hold only, one row per load test
 # MAGIC **Answered**, **Timed out** and **Errors** reflect the client's deadline, even if the server later finishes.
 # MAGIC Client percentiles include answered and timed-out waits; errors and legacy unknowns are counted separately.
 # MAGIC Server timings show terminal history records only and may be incomplete. **In flight** counts client waits,
 # MAGIC excluding cancellation cleanup. It does not measure server concurrency.
+# MAGIC Ramp requests are reported separately by stage below. Compare the target hold across warehouses,
+# MAGIC using the same ramp settings. If attempted and expected counts differ, the phase is incomplete.
+# MAGIC Submitted queries/s divides logged attempts by the scheduled phase duration. Skipped arrival slots
+# MAGIC and interrupted runs reduce this value; check coverage before treating it as sustained target load.
 # COMMAND ----------
 
+stage_records = []
 if LOAD_RUNS:
     load = spark.sql(f"""
         WITH l AS (SELECT run_id, warehouse_name, load_rate, target_qps, minutes, statement_id, state,
-                          outcome, client_seconds, client_start, due_at
+                          outcome, client_seconds, client_start, due_at, traffic_pattern, scheduled_seconds
                    FROM {LOG} WHERE test_mode = 'load' AND phase = 'load'),
              q AS ({QH}),
              j AS (SELECT l.*,
@@ -272,8 +309,10 @@ if LOAD_RUNS:
                           q.execution_status,
                           CASE WHEN outcome IN ('ANSWERED', 'TIMED_OUT') THEN client_seconds END AS wait_seconds
                    FROM l LEFT JOIN q USING (statement_id))
-        SELECT run_id AS `Run`, warehouse_name AS `Warehouse`, load_rate AS `Rate`,
+        SELECT run_id AS `Run`, warehouse_name AS `Warehouse`, load_rate AS `Rate`, traffic_pattern AS `Pattern`,
                round(max(target_qps), 2) AS `Target queries/s`, max(minutes) AS `Minutes`,
+               CAST(ceil(round(max(target_qps) * max(scheduled_seconds), 9)) AS BIGINT) AS `Expected attempts`,
+               round(count(*) / max(scheduled_seconds), 3) AS `Submitted queries/s`,
                count(*) AS `Queries attempted`,
                count_if(outcome = 'ANSWERED') AS `Answered`,
                count_if(outcome = 'TIMED_OUT') AS `Timed out`,
@@ -306,8 +345,40 @@ if LOAD_RUNS:
     load = load.merge(pd.DataFrame(flight, columns=["Run", "Peak client waits", "Average client waits"]), on="Run", how="left")
     display(load)
     OUT["load"] = load.to_dict(orient="records")
+    print("Load stages (requests grouped by scheduled stage; slow requests can overlap the next stage):")
+    stages = spark.sql(f"""
+        SELECT run_id AS `Run`, warehouse_name AS `Warehouse`, traffic_pattern AS `Pattern`,
+               coalesce(stage_number, 1) AS `Stage`, phase AS `Phase`,
+               max(scheduled_qps) AS `Stage queries/s`, max(target_qps) AS `Final target queries/s`,
+               max(scheduled_seconds) AS `Scheduled seconds`,
+               coalesce(min(scheduled_stage_start), min(due_at)) AS `Stage start UTC`,
+               min(client_start) AS `First client start UTC`, max(client_start) AS `Last client start UTC`,
+               CAST(ceil(round(max(scheduled_qps) * max(scheduled_seconds), 9)) AS BIGINT) AS `Expected attempts`,
+               round(count(*) / max(scheduled_seconds), 3) AS `Submitted queries/s`,
+               count(*) AS `Queries attempted`,
+               count_if(outcome = 'ANSWERED') AS `Answered`, count_if(outcome = 'TIMED_OUT') AS `Timed out`,
+               count_if(outcome = 'ERROR') AS `Errors`, count_if(outcome = 'UNKNOWN') AS `Legacy unknown`,
+               round(100 * count_if(outcome = 'ANSWERED') / count(*), 2) AS `Answered (%)`,
+               round(percentile(CASE WHEN outcome IN ('ANSWERED', 'TIMED_OUT') THEN client_seconds END, 0.95), 2) AS `Client p95`,
+               count_if(timestampdiff(MILLISECOND, due_at, client_start) > 1000) AS `Started late`,
+               count_if(cancellation_requested) AS `Cancellation requested`,
+               count_if(cancellation_confirmed) AS `Cancellation confirmed`,
+               count_if(outcome != 'ANSWERED' AND coalesce(observed_final_state, '') NOT IN
+                        ('SUCCEEDED', 'FAILED', 'CANCELED', 'CLOSED')) AS `Final state unconfirmed`
+        FROM {LOG} WHERE test_mode = 'load' AND phase IN ('ramp', 'load')
+        GROUP BY run_id, warehouse_name, traffic_pattern, stage_number, phase ORDER BY `Run`, `Stage`""").toPandas()
+    display(stages)
+    stage_records = stages.to_dict(orient="records")
+    OUT["load_stages"] = stage_records
 else:
     print("No load runs yet.")
+coverage = load_schedule_coverage(stage_records, LOAD_CONFIGS)
+if coverage:
+    display(pd.DataFrame(coverage))
+    OUT["load_schedule_coverage"] = coverage
+    if any(not r["Schedule complete"] for r in coverage):
+        print("WARNING: an incomplete load schedule is logged. Missing stages and partial phases cannot establish "
+              "performance at the planned target; inspect its diagnostics before repeating.")
 
 # COMMAND ----------
 

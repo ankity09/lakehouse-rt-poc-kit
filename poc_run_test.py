@@ -13,7 +13,7 @@
 # MAGIC | check | Checks the two POC warehouses, your permissions, the log table and the query file. Creates the log table. Runs nothing else. | 1 to 3 minutes |
 # MAGIC | smoke | Runs every query in the query file once on the chosen warehouse and lists any that fail. | a few minutes |
 # MAGIC | latency | Stops and restarts the chosen warehouse, then runs every query 4 times, one at a time. | 10 to 40 minutes |
-# MAGIC | load | Sends queries to the chosen warehouse at the chosen rate, many at once, for the chosen minutes. | the minutes chosen, plus 2 to 5 |
+# MAGIC | load | Optionally ramps from a low rate, then holds the chosen target for the chosen minutes. | target minutes + ramp + warm-up/cleanup |
 # MAGIC
 # MAGIC Do not change the code. If something is wrong, the notebook stops and prints what to do.
 
@@ -22,10 +22,13 @@
 dbutils.widgets.dropdown("1_mode", "check", ["check", "smoke", "latency", "load"], "1. Mode")
 dbutils.widgets.dropdown("2_warehouse", "poc-dbsql", ["poc-dbsql", "poc-rt"], "2. Warehouse")
 dbutils.widgets.dropdown("3_load_rate", "1x", ["1x", "2x", "5x"], "3. Load rate (load only)")
-dbutils.widgets.dropdown("4_minutes", "15", ["2", "15"], "4. Minutes (load only)")
+dbutils.widgets.dropdown("4_minutes", "15", ["2", "15"], "4. Minutes at target (load only)")
 dbutils.widgets.text("5_log_table", "", "5. Log table (catalog.schema.table)")
 dbutils.widgets.text("6_busiest_minute", "", "6. Busiest minute: queries (load only)")
 dbutils.widgets.text("7_timeout_seconds", "30", "7. Client timeout: seconds")
+dbutils.widgets.dropdown("8_load_pattern", "constant", ["constant", "ramp"], "8. Load pattern (load only)")
+dbutils.widgets.text("9_ramp_start_qps", "0.2", "9. Ramp starting queries/sec")
+dbutils.widgets.text("10_ramp_step_seconds", "60", "10. Seconds per ramp step (rate doubles)")
 
 # COMMAND ----------
 
@@ -45,7 +48,7 @@ from pyspark.sql.types import (BooleanType, DoubleType, IntegerType, LongType, S
                                TimestampType)
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")  # all times in UTC
-KIT_VERSION = "2026-11-09"
+KIT_VERSION = "2026-11-13"
 POLL_SECONDS = 0.5
 CLEANUP_SECONDS = 5  # separate from the application deadline; cancellation is best effort
 QUERY_FILE_NAME = "poc_queries.sql"   # must sit in the same folder as this notebook
@@ -62,6 +65,12 @@ WAREHOUSE_NAME = dbutils.widgets.get("2_warehouse")
 LOAD_RATE = dbutils.widgets.get("3_load_rate")
 MINUTES = int(dbutils.widgets.get("4_minutes") or 15)
 LOG_TABLE = dbutils.widgets.get("5_log_table").strip().strip("`")
+LOAD_PATTERN = dbutils.widgets.get("8_load_pattern")
+try:
+    RAMP_START_QPS = float(dbutils.widgets.get("9_ramp_start_qps").strip())
+    RAMP_STEP_SECONDS = float(dbutils.widgets.get("10_ramp_step_seconds").strip())
+except ValueError:
+    RAMP_START_QPS = RAMP_STEP_SECONDS = float("nan")  # checked before sending load
 
 CTX = dbutils.notebook.entry_point.getDbutils().notebook().getContext()
 HOST = CTX.apiUrl().get().rstrip("/")
@@ -405,7 +414,9 @@ LOG_SCHEMA = StructType([StructField(n, t) for n, t in [
     ("client_outcome", StringType()), ("initial_state", StringType()), ("final_state", StringType()),
     ("error_code", StringType()), ("http_status", IntegerType()), ("cancel_requested", BooleanType()),
     ("cancel_confirmed", BooleanType()), ("cleanup_error", StringType()), ("cleanup_seconds", DoubleType()),
-    ("warehouse_config", StringType()), ("response_overrun_seconds", DoubleType())]])
+    ("warehouse_config", StringType()), ("response_overrun_seconds", DoubleType()),
+    ("load_pattern", StringType()), ("load_stage", IntegerType()), ("stage_qps", DoubleType()),
+    ("stage_seconds", DoubleType()), ("stage_start", TimestampType()), ("load_config", StringType())]])
 
 
 def ensure_log_schema():
@@ -437,7 +448,8 @@ def ts(t):
     return dt.datetime.fromtimestamp(t, tz=dt.timezone.utc) if t is not None else None
 
 
-def log_row(w, b, res, phase, round_=None, seq=None, due=None, target_qps=None):
+def log_row(w, b, res, phase, round_=None, seq=None, due=None, target_qps=None,
+            stage=None, stage_start=None, load_config=None):
     return (RUN_ID, MODE, phase, KIT_VERSION, w["name"], w["id"], LOAD_RATE if MODE == "load" else None,
             target_qps, MINUTES if MODE == "load" else None, TIMEOUT_SECONDS, b["query_id"], b["window"],
             b["variant"], b["label"], round_, seq, res["statement_id"], res["state"], res["error"],
@@ -445,7 +457,10 @@ def log_row(w, b, res, phase, round_=None, seq=None, due=None, target_qps=None):
             ts(res["t1"]), round(res["t1"] - res["t0"], 3), USER,
             res["client_outcome"], res["initial_state"], res["final_state"], res["error_code"], res["http_status"],
             res["cancel_requested"], res["cancel_confirmed"], res["cleanup_error"],
-            round(res["cleanup_seconds"], 3), warehouse_config(w), round(res["response_overrun_seconds"], 3))
+            round(res["cleanup_seconds"], 3), warehouse_config(w), round(res["response_overrun_seconds"], 3),
+            load_config["pattern"] if load_config else None, stage["index"] if stage else None,
+            float(stage["qps"]) if stage else None, float(stage["seconds"]) if stage else None,
+            ts(stage_start), json.dumps(load_config, sort_keys=True) if load_config else None)
 
 
 def write_log(rows):
@@ -517,6 +532,40 @@ print(f"Run ID: {RUN_ID} | Run by: {USER}")
 # COMMAND ----------
 
 # Checks shared by every mode
+def build_load_stages(target_qps, hold_seconds, pattern, start_qps=0.2, step_seconds=60):
+    """Doubling steps below the target, followed by a separate full-duration target hold."""
+    if pattern not in ("constant", "ramp"):
+        raise ValueError("Set '8. Load pattern' to constant or ramp.")
+    if not math.isfinite(target_qps) or target_qps <= 0 or not math.isfinite(hold_seconds) or hold_seconds <= 0:
+        raise ValueError("The target rate and minutes at target must be positive finite numbers.")
+    rates = []
+    if pattern == "ramp":
+        if not math.isfinite(start_qps) or not 0 < start_qps <= target_qps:
+            raise ValueError("Set '9. Ramp starting queries/sec' above 0 and no higher than the target queries/sec.")
+        if not math.isfinite(step_seconds) or not 5 <= step_seconds <= 600:
+            raise ValueError("Set '10. Seconds per ramp step' to a number from 5 to 600.")
+        rate = start_qps
+        while rate < target_qps:
+            rates.append(rate)
+            if len(rates) > 60:
+                raise ValueError("The ramp needs more than 60 steps. Increase the ramp starting queries/sec.")
+            rate *= 2
+    stages, offset = [], 0.0
+    for rate, seconds, phase in [(r, step_seconds, "ramp") for r in rates] + [(target_qps, hold_seconds, "load")]:
+        stages.append({"index": len(stages) + 1, "phase": phase, "qps": float(rate),
+                       "seconds": float(seconds), "offset": offset})
+        offset += seconds
+    return stages
+
+
+def load_schedule(stages):
+    """Yield due offsets in half-open stages; do not duplicate a request at a boundary."""
+    for stage in stages:
+        count = math.ceil(round(stage["qps"] * stage["seconds"], 9))
+        for i in range(count):
+            yield stage["offset"] + i / stage["qps"], stage
+
+
 if MODE not in ("check", "smoke", "latency", "load") or WAREHOUSE_NAME not in POC_WAREHOUSES \
         or LOAD_RATE not in RATE_MULTIPLIERS:
     stop("A setting at the top of the notebook has an unexpected value. Pick Mode, Warehouse and Load rate from the "
@@ -530,6 +579,12 @@ if not 5 <= TIMEOUT_SECONDS <= 50:
 if MODE == "load" and BUSIEST_MINUTE_QUERIES < 1:
     stop("Set '6. Busiest minute' before a load test: the most queries your application sent in one minute so far. "
          "The README has SQL that finds it in your query history. Then click Run all again.")
+if MODE == "load":
+    try:
+        build_load_stages(BUSIEST_MINUTE_QUERIES * RATE_MULTIPLIERS[LOAD_RATE] / 60,
+                          MINUTES * 60, LOAD_PATTERN, RAMP_START_QPS, RAMP_STEP_SECONDS)
+    except ValueError as e:
+        stop(str(e))
 
 QUERY_PATH, BLOCKS, PROBLEMS, WARNINGS = load_queries()
 WAREHOUSES = list_warehouses()
@@ -707,12 +762,18 @@ def mode_latency(w):
 def mode_load(w):
     mult = RATE_MULTIPLIERS[LOAD_RATE]
     qps = BUSIEST_MINUTE_QUERIES * mult / 60.0
+    stages = build_load_stages(qps, MINUTES * 60, LOAD_PATTERN, RAMP_START_QPS, RAMP_STEP_SECONDS)
+    config = {"pattern": LOAD_PATTERN, "target_qps": qps, "hold_seconds": MINUTES * 60,
+              "start_qps": RAMP_START_QPS if LOAD_PATTERN == "ramp" else None,
+              "step_seconds": RAMP_STEP_SECONDS if LOAD_PATTERN == "ramp" else None,
+              "step_multiplier": 2 if LOAD_PATTERN == "ramp" else None, "stages": stages,
+              "late_arrival_policy": "skip slots more than one request interval (max 1 s) overdue"}
     start_and_wait(w)
     print(f"\nWarm-up: running each of the {len(BLOCKS)} queries once (not counted in the results)...")
     warm = []
     for i, b in enumerate(BLOCKS, 1):
         res = run_sql(API, w["id"], wrap(b["sql"], f"{RUN_ID}-w{i}"))
-        warm.append(log_row(w, b, res, "warmup", seq=i))
+        warm.append(log_row(w, b, res, "warmup", seq=i, target_qps=qps, load_config=config))
     if summarize(warm)["answered"] != len(warm):
         write_log(warm)
         print_diagnostics(warm)
@@ -721,35 +782,49 @@ def mode_load(w):
     session = new_session(workers)
     rows, lock = [], threading.Lock()
 
-    def task(seq, b, due):
+    def task(seq, b, due, stage, stage_start):
         res = run_sql(session, w["id"], wrap(b["sql"], f"{RUN_ID}-q{seq}"))
-        row = log_row(w, b, res, "load", seq=seq, due=due, target_qps=qps)
+        row = log_row(w, b, res, stage["phase"], seq=seq, due=due, target_qps=qps,
+                      stage=stage, stage_start=stage_start, load_config=config)
         with lock:
             rows.append(row)
 
-    print(f"\nLoad test: {LOAD_RATE} the busiest minute = {qps:.1f} queries per second "
-          f"({BUSIEST_MINUTE_QUERIES * mult} a minute) for {MINUTES} minutes, cycling through the query file. "
+    print(f"\nLoad test: {LOAD_PATTERN}; target {LOAD_RATE} the busiest minute = {qps:.2f} queries per second "
+          f"({BUSIEST_MINUTE_QUERIES * mult} a minute), held for {MINUTES} minutes after any ramp. "
+          f"Cycling through the query file. "
           f"Client waits end after {TIMEOUT_SECONDS} s; cancellation is then requested for unfinished statements.\n")
+    for stage in stages:
+        print(f"  Stage {stage['index']}: {'ramp' if stage['phase'] == 'ramp' else 'target hold'}, "
+              f"{stage['qps']:.2f} queries/s for {stage['seconds']:g} s")
     start = time.time() + 2
-    deadline = start + MINUTES * 60
-    sent, next_report = 0, start + 60
+    mono_start = time.monotonic() + 2
+    sent, missed, next_report, previous_stage = 0, 0, mono_start + 60, None
     futures = []
     try:
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            while True:
-                due = start + sent / qps
-                if due >= deadline:
-                    break
-                delay = due - time.time()
+            for offset, stage in load_schedule(stages):
+                due = start + offset
+                delay = mono_start + offset - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-                futures.append(ex.submit(task, sent + 1, BLOCKS[sent % len(BLOCKS)], due))
-                sent += 1
-                if time.time() >= next_report:
+                # A stalled scheduler must not turn missed arrivals into a catch-up burst.
+                lag_limit = min(1.0, 1.0 / stage["qps"])
+                if time.monotonic() - (mono_start + offset) > lag_limit:
+                    missed += 1
+                else:
+                    if previous_stage != stage["index"]:
+                        print(f"Stage {stage['index']} starting at {ts(start + stage['offset']).isoformat()}: "
+                              f"{stage['phase']}, {stage['qps']:.2f} queries/s")
+                        previous_stage = stage["index"]
+                    futures.append(ex.submit(task, sent + 1, BLOCKS[sent % len(BLOCKS)], due,
+                                             stage, start + stage["offset"]))
+                    sent += 1
+                if time.monotonic() >= next_report:
                     with lock:
                         s = summarize(list(rows))
-                    print(f"{(time.time() - start) / 60:4.1f} min: {sent:,} sent, {s['answered']:,} answered, "
-                          f"{s['timed_out']:,} timed out, {s['errors']:,} errors")
+                    print(f"{(time.monotonic() - mono_start) / 60:4.1f} min ({stage['phase']}, "
+                          f"{stage['qps']:.2f}/s): {sent:,} sent, {s['answered']:,} answered, "
+                          f"{s['timed_out']:,} timed out, {s['errors']:,} errors, {missed:,} arrival slots skipped")
                     next_report += 60
             print(f"All {sent:,} queries submitted to the notebook workers. Draining client waits "
                   f"({TIMEOUT_SECONDS} s each) and cancellation checks ({CLEANUP_SECONDS} s budget each)...")
@@ -761,10 +836,28 @@ def mode_load(w):
         write_log(warm + rows)
     s = summarize(rows)
     late = sum(1 for r in rows if r[21] and r[20] and (r[21] - r[20]).total_seconds() > 1)
-    s.update({"target_qps": round(qps, 2), "sent": sent, "peak_in_flight": peak_in_flight(rows), "sent_late": late})
-    print(f"\nNotebook-side summary: {s['answered']:,} answered, {s['timed_out']:,} timed out, {s['errors']:,} errors; "
+    s.update({"target_qps": round(qps, 2), "sent": sent, "peak_in_flight": peak_in_flight(rows), "sent_late": late,
+              "missed_arrivals": missed, "schedule_complete": missed == 0,
+              "load_config": config, "stages": []})
+    for stage in stages:
+        stage_rows = [r for r in rows if r[37] == stage["index"]]
+        stage_summary = {**stage, **summarize(stage_rows), "peak_in_flight": peak_in_flight(stage_rows)}
+        stage_summary["expected_attempts"] = math.ceil(round(stage["qps"] * stage["seconds"], 9))
+        stage_summary["missed_arrivals"] = stage_summary["expected_attempts"] - len(stage_rows)
+        s["stages"].append(stage_summary)
+        print(f"Stage {stage['index']} ({stage['phase']}, {stage['qps']:.2f}/s): "
+              f"{stage_summary['queries']:,} attempted, {stage_summary['answered']:,} answered, "
+              f"{stage_summary['timed_out']:,} timed out, {stage_summary['errors']:,} errors, "
+              f"{stage_summary['missed_arrivals']:,} arrival slots skipped")
+    s["target_hold"] = summarize([r for r in rows if r[2] == "load"])
+    print(f"\nNotebook-side summary (ramp + target hold): {s['answered']:,} answered, {s['timed_out']:,} timed out, {s['errors']:,} errors; "
           f"median {s['median_s']} s; peak {s['peak_in_flight']} client waits in flight.")
+    print("Target hold only: " + json.dumps(s["target_hold"]) + ". Use this phase for the target-rate comparison.")
     print_diagnostics(rows)
+    if missed:
+        print(f"WARNING: {missed:,} scheduled arrival slots were skipped after notebook scheduling pauses. "
+              "They were not sent late or replayed as a burst. Expected versus attempted counts show the gap; "
+              "this run is below the requested load and cannot establish sustained performance at that target.")
     if late > 0.01 * max(sent, 1):
         print(f"WARNING: {late:,} queries were sent more than 1 s late, so the notebook couldn't keep up with the "
               f"rate. Tell Databricks; the results understate the load.")
